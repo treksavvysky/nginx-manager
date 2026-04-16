@@ -6,7 +6,7 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.104.0",
-    "httpx>=0.25.0",
+    "httpx>=0.28.1",
     "pydantic>=2.5.0",
     "pydantic-settings>=2.1.0",
     "pytest>=7.4.0",
