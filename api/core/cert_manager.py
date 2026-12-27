@@ -351,10 +351,10 @@ class CertManager:
             fullchain_content = cert_pem
         fullchain_path.write_bytes(fullchain_content)
 
-        # Save private key (encrypt at rest if enabled)
+        # Save private key as plaintext PEM for NGINX (ssl_certificate_key requires unencrypted PEM);
+        # database keys remain encrypted via ENCRYPT_PRIVATE_KEYS.
         privkey_path = cert_dir / "privkey.pem"
-        encryption = get_encryption_service()
-        privkey_path.write_bytes(encryption.encrypt(key_pem))
+        privkey_path.write_bytes(key_pem)
         # Restrict permissions on private key
         privkey_path.chmod(0o600)
 
@@ -505,13 +505,18 @@ class CertManager:
         for cert in certs:
             if cert.not_after:
                 days_left = (cert.not_after - datetime.utcnow()).days
-                if 0 < days_left <= days:
+                if days_left <= days:
                     expiring.append(cert)
 
         return expiring
 
     async def request_certificate(
-        self, domain: str, alt_names: list[str] = None, auto_renew: bool = True, dry_run: bool = False
+        self,
+        domain: str,
+        alt_names: list[str] = None,
+        auto_renew: bool = True,
+        dry_run: bool = False,
+        replace_existing: bool = False,
     ) -> Certificate | CertificateDryRunResult:
         """
         Request a new certificate from Let's Encrypt.
@@ -525,7 +530,7 @@ class CertManager:
         Returns:
             Certificate on success, or CertificateDryRunResult for dry run
         """
-        all_domains = [domain] + (alt_names or [])
+        all_domains = list(dict.fromkeys([domain] + (alt_names or [])))
         warnings = []
 
         # Check DNS resolution
@@ -583,7 +588,7 @@ class CertManager:
         # Check for existing certificate
         existing = await self.get_certificate(domain)
         if existing:
-            if existing.status in [CertificateStatus.VALID, CertificateStatus.PENDING]:
+            if not replace_existing and existing.status in [CertificateStatus.VALID, CertificateStatus.PENDING]:
                 raise CertificateError(
                     f"Certificate already exists for {domain} with status {existing.status.value}",
                     domain=domain,
@@ -862,7 +867,10 @@ class CertManager:
         try:
             # Request new certificate (same as initial request)
             new_cert = await self.request_certificate(
-                domain=domain, alt_names=cert.alt_names, auto_renew=cert.auto_renew
+                domain=domain,
+                alt_names=[d for d in (cert.alt_names or []) if d != domain],
+                auto_renew=cert.auto_renew,
+                replace_existing=True,
             )
 
             # Update renewal timestamp
