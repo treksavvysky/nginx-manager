@@ -34,7 +34,7 @@ josepy>=1.13.0
 APScheduler>=3.10.0
 
 # MCP (Model Context Protocol) server
-mcp[cli]>=1.0.0
+mcp[cli]>=1.0.0,<2
 
 # Authentication (Phase 5)
 PyJWT>=2.8.0
