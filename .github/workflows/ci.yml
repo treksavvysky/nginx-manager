@@ -69,4 +69,4 @@ jobs:
         run: docker build -f docker/api/Dockerfile -t nginx-manager-api:test .
 
       - name: Build NGINX image
-        run: docker build -f docker/nginx/Dockerfile -t nginx-manager-nginx:test .
+        run: docker build -t nginx-manager-nginx:test docker/nginx
