@@ -352,8 +352,9 @@ class TestCertManagerRenewalAndKeyFixes:
         mock_db.insert = AsyncMock()
         mock_db.update = AsyncMock()
 
-        with patch("core.cert_manager.get_acme_service", return_value=mock_acme), patch(
-            "core.cert_manager.get_database", return_value=mock_db
+        with (
+            patch("core.cert_manager.get_acme_service", return_value=mock_acme),
+            patch("core.cert_manager.get_database", return_value=mock_db),
         ):
             manager = CertManager()
 
@@ -374,26 +375,25 @@ class TestCertManagerRenewalAndKeyFixes:
             "alt_names": ["example.com", "www.example.com"],
         }
 
-        with patch.object(manager, "get_certificate", return_value=existing_valid), patch.object(
-            manager, "check_domain_dns", return_value=(True, ["1.2.3.4"])
-        ), patch.object(manager, "check_port_accessible", return_value=True), patch.object(
-            manager, "_ensure_acme_challenge_routing", return_value=False
-        ), patch.object(
-            manager, "_save_acme_account", new=AsyncMock()
-        ), patch.object(
-            manager,
-            "_save_certificate_files",
-            new=AsyncMock(
-                return_value={
-                    "fullchain_path": "/etc/ssl/certs/example.com/fullchain.pem",
-                    "privkey_path": "/etc/ssl/certs/example.com/privkey.pem",
-                    "chain_path": "/etc/ssl/certs/example.com/chain.pem",
-                }
+        with (
+            patch.object(manager, "get_certificate", return_value=existing_valid),
+            patch.object(manager, "check_domain_dns", return_value=(True, ["1.2.3.4"])),
+            patch.object(manager, "check_port_accessible", return_value=True),
+            patch.object(manager, "_ensure_acme_challenge_routing", return_value=False),
+            patch.object(manager, "_save_acme_account", new=AsyncMock()),
+            patch.object(
+                manager,
+                "_save_certificate_files",
+                new=AsyncMock(
+                    return_value={
+                        "fullchain_path": "/etc/ssl/certs/example.com/fullchain.pem",
+                        "privkey_path": "/etc/ssl/certs/example.com/privkey.pem",
+                        "chain_path": "/etc/ssl/certs/example.com/chain.pem",
+                    }
+                ),
             ),
-        ), patch.object(
-            manager, "_upgrade_site_to_ssl", new=AsyncMock(return_value=False)
-        ), patch(
-            "core.cert_manager.parse_certificate", return_value=parsed_info
+            patch.object(manager, "_upgrade_site_to_ssl", new=AsyncMock(return_value=False)),
+            patch("core.cert_manager.parse_certificate", return_value=parsed_info),
         ):
             # Direct request_certificate without replace_existing still rejects VALID cert
             with pytest.raises(CertificateError, match="already exists"):
@@ -417,9 +417,10 @@ class TestCertManagerRenewalAndKeyFixes:
         key_pem = b"-----BEGIN PRIVATE KEY-----\nKEY\n-----END PRIVATE KEY-----\n"
         chain_pem = b"-----BEGIN CERTIFICATE-----\nCHAIN\n-----END CERTIFICATE-----\n"
 
-        with patch.object(manager, "_get_cert_dir", return_value=tmp_path / "example.com"), patch(
-            "core.cert_manager.get_encryption_service"
-        ) as mock_enc:
+        with (
+            patch.object(manager, "_get_cert_dir", return_value=tmp_path / "example.com"),
+            patch("core.cert_manager.get_encryption_service") as mock_enc,
+        ):
             paths = await manager._save_certificate_files("example.com", cert_pem, key_pem, chain_pem)
 
         mock_enc.assert_not_called()
@@ -428,4 +429,3 @@ class TestCertManagerRenewalAndKeyFixes:
         assert privkey_path.read_bytes() == key_pem
         assert stat.S_IMODE(privkey_path.stat().st_mode) == 0o600
         assert (tmp_path / "example.com" / "fullchain.pem").read_bytes() == cert_pem + chain_pem
-
