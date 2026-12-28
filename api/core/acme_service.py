@@ -185,6 +185,7 @@ class ACMEService:
         # Associate existing account registration with the client
         # so it uses KID-based auth (not embedded JWK) for subsequent requests
         if account.account_url:
+
             def do_query_registration():
                 regr = messages.RegistrationResource(
                     uri=account.account_url,

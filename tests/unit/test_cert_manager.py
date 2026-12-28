@@ -5,8 +5,9 @@ Tests the CertManager class with mocked ACME service.
 """
 
 import json
+import stat
 from datetime import datetime, timedelta
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -298,3 +299,133 @@ class TestCertManagerDiagnostic:
                     assert result.has_certificate is True
                     assert result.certificate_valid is True
                     assert result.certificate_issuer == "Let's Encrypt"
+
+
+class TestCertManagerRenewalAndKeyFixes:
+    """Regression tests for renewal, expiry scheduling, SAN deduplication, and PEM key saving."""
+
+    @pytest.mark.asyncio
+    async def test_get_expiring_soon_includes_expired_certs(self):
+        """Expired certificates (days_left <= 0) must still be picked up for renewal."""
+        with patch("core.cert_manager.get_acme_service"), patch("core.cert_manager.get_database"):
+            manager = CertManager()
+
+        expiring_soon = Certificate(
+            domain="soon.example.com",
+            certificate_type=CertificateType.LETSENCRYPT,
+            status=CertificateStatus.VALID,
+            not_after=datetime.utcnow() + timedelta(days=10),
+        )
+        already_expired = Certificate(
+            domain="expired.example.com",
+            certificate_type=CertificateType.LETSENCRYPT,
+            status=CertificateStatus.EXPIRED,
+            not_after=datetime.utcnow() - timedelta(days=5),
+        )
+        far_future = Certificate(
+            domain="fresh.example.com",
+            certificate_type=CertificateType.LETSENCRYPT,
+            status=CertificateStatus.VALID,
+            not_after=datetime.utcnow() + timedelta(days=60),
+        )
+
+        with patch.object(manager, "list_certificates", return_value=[expiring_soon, already_expired, far_future]):
+            result = await manager.get_expiring_soon(days=30)
+
+        domains = [c.domain for c in result]
+        assert "soon.example.com" in domains
+        assert "expired.example.com" in domains
+        assert "fresh.example.com" not in domains
+
+    @pytest.mark.asyncio
+    async def test_renew_certificate_replaces_existing_valid_cert_and_deduplicates_sans(self):
+        """renew_certificate passes replace_existing=True and filters duplicate apex domain from alt_names."""
+        mock_acme = MagicMock()
+        mock_acme.register_account = AsyncMock(return_value=MagicMock(id="acme-1"))
+        mock_order = MagicMock(uri="https://acme.example/order/1", authorizations=[])
+        mock_acme.create_order = AsyncMock(return_value=mock_order)
+        mock_acme.poll_authorization = AsyncMock(return_value=mock_order)
+        mock_acme.finalize_order = AsyncMock(return_value=(b"CERT", b"KEY", b"CHAIN"))
+
+        mock_db = MagicMock()
+        mock_db.delete = AsyncMock()
+        mock_db.insert = AsyncMock()
+        mock_db.update = AsyncMock()
+
+        with (
+            patch("core.cert_manager.get_acme_service", return_value=mock_acme),
+            patch("core.cert_manager.get_database", return_value=mock_db),
+        ):
+            manager = CertManager()
+
+        existing_valid = Certificate(
+            domain="example.com",
+            alt_names=["example.com", "www.example.com"],
+            certificate_type=CertificateType.LETSENCRYPT,
+            status=CertificateStatus.VALID,
+            not_after=datetime.utcnow() + timedelta(days=15),
+        )
+
+        parsed_info = {
+            "issuer": "Let's Encrypt",
+            "serial_number": "1234",
+            "not_before": datetime.utcnow(),
+            "not_after": datetime.utcnow() + timedelta(days=90),
+            "fingerprint_sha256": "deadbeef",
+            "alt_names": ["example.com", "www.example.com"],
+        }
+
+        with (
+            patch.object(manager, "get_certificate", return_value=existing_valid),
+            patch.object(manager, "check_domain_dns", return_value=(True, ["1.2.3.4"])),
+            patch.object(manager, "check_port_accessible", return_value=True),
+            patch.object(manager, "_ensure_acme_challenge_routing", return_value=False),
+            patch.object(manager, "_save_acme_account", new=AsyncMock()),
+            patch.object(
+                manager,
+                "_save_certificate_files",
+                new=AsyncMock(
+                    return_value={
+                        "fullchain_path": "/etc/ssl/certs/example.com/fullchain.pem",
+                        "privkey_path": "/etc/ssl/certs/example.com/privkey.pem",
+                        "chain_path": "/etc/ssl/certs/example.com/chain.pem",
+                    }
+                ),
+            ),
+            patch.object(manager, "_upgrade_site_to_ssl", new=AsyncMock(return_value=False)),
+            patch("core.cert_manager.parse_certificate", return_value=parsed_info),
+        ):
+            # Direct request_certificate without replace_existing still rejects VALID cert
+            with pytest.raises(CertificateError, match="already exists"):
+                await manager.request_certificate(domain="example.com", alt_names=["example.com", "www.example.com"])
+
+            # renew_certificate replaces the existing VALID cert and deduplicates domains
+            renewed = await manager.renew_certificate(domain="example.com", force=False)
+
+        assert renewed.status == CertificateStatus.VALID
+        mock_db.delete.assert_awaited_once_with("certificates", "example.com", "domain")
+        mock_acme.create_order.assert_awaited_once_with(["example.com", "www.example.com"])
+        mock_acme.finalize_order.assert_awaited_once_with(mock_order, ["example.com", "www.example.com"])
+
+    @pytest.mark.asyncio
+    async def test_save_certificate_files_writes_plaintext_privkey_mode_600(self, tmp_path):
+        """_save_certificate_files must write plaintext PEM privkey.pem (mode 600) for NGINX even when ENCRYPT_PRIVATE_KEYS=true."""
+        with patch("core.cert_manager.get_acme_service"), patch("core.cert_manager.get_database"):
+            manager = CertManager()
+
+        cert_pem = b"-----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----\n"
+        key_pem = b"-----BEGIN PRIVATE KEY-----\nKEY\n-----END PRIVATE KEY-----\n"
+        chain_pem = b"-----BEGIN CERTIFICATE-----\nCHAIN\n-----END CERTIFICATE-----\n"
+
+        with (
+            patch.object(manager, "_get_cert_dir", return_value=tmp_path / "example.com"),
+            patch("core.cert_manager.get_encryption_service") as mock_enc,
+        ):
+            paths = await manager._save_certificate_files("example.com", cert_pem, key_pem, chain_pem)
+
+        mock_enc.assert_not_called()
+        privkey_path = tmp_path / "example.com" / "privkey.pem"
+        assert paths["privkey_path"] == str(privkey_path)
+        assert privkey_path.read_bytes() == key_pem
+        assert stat.S_IMODE(privkey_path.stat().st_mode) == 0o600
+        assert (tmp_path / "example.com" / "fullchain.pem").read_bytes() == cert_pem + chain_pem
